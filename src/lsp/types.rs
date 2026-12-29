@@ -297,6 +297,8 @@ pub enum LspNotification {
     /// Diagnostics for a document
     Diagnostics {
         uri: String,
+        /// The document version the report is about, when the server says so
+        version: Option<i32>,
         diagnostics: Vec<Diagnostic>,
     },
 

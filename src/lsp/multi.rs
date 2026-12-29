@@ -157,6 +157,40 @@ struct LspInstance {
     progress: Option<LspProgressState>,
     current_file: Option<PathBuf>,
     document_versions: HashMap<PathBuf, i32>,
+    /// Version of the last diagnostics report passed on for each open document.
+    /// Versions start again at 1 on every open, so an entry goes away with it.
+    diagnostics_versions: HashMap<PathBuf, i32>,
+}
+
+impl LspInstance {
+    /// Whether a diagnostics report is for older text than the last one for
+    /// that file. Reports without a version are never late.
+    fn is_late_diagnostics(&mut self, uri: &str, version: Option<i32>) -> bool {
+        let Some(version) = version else {
+            return false;
+        };
+        let Some((path, &current)) = self
+            .document_versions
+            .iter()
+            .find(|(path, _)| super::path_to_uri(path) == uri)
+        else {
+            return false;
+        };
+        if version > current {
+            // About the document as it was before it was closed and opened
+            // again. Remembering it would hide the reports for the new one.
+            return false;
+        }
+        let shown = self
+            .diagnostics_versions
+            .entry(path.clone())
+            .or_insert(version);
+        if version < *shown {
+            return true;
+        }
+        *shown = version;
+        false
+    }
 }
 
 struct LspProgressState {
@@ -558,6 +592,7 @@ impl MultiLspManager {
                         progress: None,
                         current_file: None,
                         document_versions: HashMap::new(),
+                        diagnostics_versions: HashMap::new(),
                     },
                 );
                 Ok(true)
@@ -668,6 +703,11 @@ impl MultiLspManager {
                         }
                     }
                 }
+                if let LspNotification::Diagnostics { uri, version, .. } = &notification {
+                    if instance.is_late_diagnostics(uri, *version) {
+                        continue;
+                    }
+                }
                 if let LspNotification::Error { message } = &notification {
                     // Not all LSP "error" notifications are fatal (for example stderr logs).
                     // Keep the server ready unless we detect a transport/startup failure.
@@ -703,6 +743,7 @@ impl MultiLspManager {
         if let Some(instance) = self.get_instance_mut(lang) {
             if instance.ready {
                 instance.document_versions.insert(path.clone(), 1);
+                instance.diagnostics_versions.remove(path);
                 instance.manager.did_open(path, text)?;
                 instance.current_file = Some(path.clone());
             }
@@ -751,6 +792,7 @@ impl MultiLspManager {
             if instance.ready {
                 instance.manager.did_close(path)?;
                 instance.document_versions.remove(path);
+                instance.diagnostics_versions.remove(path);
                 if instance.current_file.as_ref() == Some(path) {
                     instance.current_file = None;
                 }
@@ -954,6 +996,7 @@ impl MultiLspManager {
         } else {
             instance.manager.did_open(path, text)?;
             instance.document_versions.insert(path.clone(), 1);
+            instance.diagnostics_versions.remove(path);
             Ok(true)
         }
     }
@@ -1261,9 +1304,103 @@ mod tests {
                 progress: None,
                 current_file: None,
                 document_versions: HashMap::new(),
+                diagnostics_versions: HashMap::new(),
             },
         );
         manager
+    }
+
+    /// A manager with one open Rust document at version 1, the sender its
+    /// server's notifications arrive on, and what the editor is told.
+    fn manager_with_open_document() -> (
+        MultiLspManager,
+        mpsc::Sender<LspNotification>,
+        mpsc::Receiver<crate::lsp::LspRequest>,
+        PathBuf,
+    ) {
+        let mut manager = manager_with_rust_notifications(vec![]);
+        let (request_tx, request_rx) = mpsc::channel();
+        let (notification_tx, notification_rx) = mpsc::channel();
+        let server = &mut manager
+            .instances
+            .get_mut(&LanguageId::Rust)
+            .unwrap()
+            .manager;
+        server.request_tx = request_tx;
+        server.notification_rx = notification_rx;
+        let path = std::env::temp_dir().join("nevi_late_diagnostics.rs");
+        manager.did_open(&path, "fn main() {}").unwrap();
+        (manager, notification_tx, request_rx, path)
+    }
+
+    fn report(path: &PathBuf, version: Option<i32>) -> LspNotification {
+        LspNotification::Diagnostics {
+            uri: crate::lsp::path_to_uri(path),
+            version,
+            diagnostics: vec![],
+        }
+    }
+
+    /// The versions of the reports the editor gets to see.
+    fn shown_versions(manager: &mut MultiLspManager) -> Vec<Option<i32>> {
+        manager
+            .poll_notifications()
+            .into_iter()
+            .map(|(_, notification)| match notification {
+                LspNotification::Diagnostics { version, .. } => version,
+                other => panic!("expected diagnostics, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_diagnostics_report_for_older_text_is_ignored() {
+        let (mut manager, server, _requests, path) = manager_with_open_document();
+        manager.did_change(&path, "\nfn main() {}").unwrap();
+        manager.did_change(&path, "\n\nfn main() {}").unwrap();
+
+        for version in [Some(2), Some(1), Some(2), None, Some(1), Some(3), Some(2)] {
+            server.send(report(&path, version)).unwrap();
+        }
+        assert_eq!(
+            shown_versions(&mut manager),
+            [Some(2), Some(2), None, Some(3)]
+        );
+    }
+
+    #[test]
+    fn diagnostics_versions_are_kept_per_file() {
+        let (mut manager, server, _requests, path) = manager_with_open_document();
+        manager.did_change(&path, "\nfn main() {}").unwrap();
+        let other = path.with_file_name("nevi_late_diagnostics_other.rs");
+
+        server.send(report(&path, Some(2))).unwrap();
+        server.send(report(&other, Some(1))).unwrap();
+        assert_eq!(shown_versions(&mut manager), [Some(2), Some(1)]);
+    }
+
+    #[test]
+    fn a_reopened_document_shows_reports_from_version_1_again() {
+        let (mut manager, server, _requests, path) = manager_with_open_document();
+        manager.did_change(&path, "\nfn main() {}").unwrap();
+        server.send(report(&path, Some(2))).unwrap();
+        assert_eq!(shown_versions(&mut manager), [Some(2)]);
+
+        // Switching buffers and back.
+        manager.did_close(&path).unwrap();
+        manager.did_open(&path, "\nfn main() {}").unwrap();
+        // A leftover of the first open must not hide the reports of this one.
+        server.send(report(&path, Some(2))).unwrap();
+        server.send(report(&path, Some(1))).unwrap();
+        assert_eq!(shown_versions(&mut manager), [Some(2), Some(1)]);
+
+        // Opened again without a close, as after `:LspRestart`.
+        manager.did_change(&path, "fn main() {}").unwrap();
+        server.send(report(&path, Some(2))).unwrap();
+        assert_eq!(shown_versions(&mut manager), [Some(2)]);
+        manager.did_open(&path, "fn main() {}").unwrap();
+        server.send(report(&path, Some(1))).unwrap();
+        assert_eq!(shown_versions(&mut manager), [Some(1)]);
     }
 
     #[test]

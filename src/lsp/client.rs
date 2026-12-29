@@ -172,6 +172,7 @@ fn client_capabilities() -> ClientCapabilities {
                         lsp_types::DiagnosticTag::DEPRECATED,
                     ],
                 }),
+                version_support: Some(true),
                 ..Default::default()
             }),
             code_action: Some(lsp_types::CodeActionClientCapabilities {
@@ -1507,6 +1508,10 @@ fn handle_notification(method: &str, params: Option<Value>) -> Option<LspNotific
         "textDocument/publishDiagnostics" => {
             let params = params?;
             let uri = params.get("uri")?.as_str()?.to_string();
+            let version = params
+                .get("version")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok());
             let diagnostics_json = params.get("diagnostics")?.as_array()?;
 
             let diagnostics: Vec<Diagnostic> = diagnostics_json
@@ -1587,7 +1592,11 @@ fn handle_notification(method: &str, params: Option<Value>) -> Option<LspNotific
                 })
                 .collect();
 
-            Some(LspNotification::Diagnostics { uri, diagnostics })
+            Some(LspNotification::Diagnostics {
+                uri,
+                version,
+                diagnostics,
+            })
         }
         "window/showMessage" | "window/logMessage" => {
             let params = params?;
@@ -2959,6 +2968,39 @@ mod tests {
                 lsp_types::DiagnosticTag::DEPRECATED,
             ])
         );
+    }
+
+    #[test]
+    fn client_capabilities_advertise_diagnostic_versions() {
+        assert_eq!(
+            client_capabilities()
+                .text_document
+                .and_then(|text_document| text_document.publish_diagnostics)
+                .and_then(|diagnostics| diagnostics.version_support),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn publish_diagnostics_reads_the_optional_version() {
+        for (params, expected) in [
+            (
+                json!({ "uri": "file:///a.rs", "version": 7, "diagnostics": [] }),
+                Some(7),
+            ),
+            (json!({ "uri": "file:///a.rs", "diagnostics": [] }), None),
+            (
+                json!({ "uri": "file:///a.rs", "version": null, "diagnostics": [] }),
+                None,
+            ),
+        ] {
+            let notification =
+                handle_notification("textDocument/publishDiagnostics", Some(params)).unwrap();
+            let LspNotification::Diagnostics { version, .. } = notification else {
+                panic!("expected diagnostics, got {notification:?}");
+            };
+            assert_eq!(version, expected);
+        }
     }
 
     #[test]
